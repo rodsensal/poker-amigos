@@ -293,7 +293,7 @@ function view(R, pid) {
   const players = {};
   for (const [u, p] of Object.entries(R.players))
     players[u] = { name: p.name, seat: p.seat, stack: p.stack, bet: p.bet, total: p.total, inHand: p.inHand, folded: p.folded,
-      allin: p.allin, sitout: p.sitout, leaving: !!p.leaving, pend: p.pend == null ? null : p.pend, elim: p.elim || null, online: online.has(u) };
+      allin: p.allin, sitout: p.sitout, leaving: !!p.leaving, pend: p.pend == null ? null : p.pend, elim: p.elim || null, online: online.has(u), av: R.av[u] || null };
   const mine = R.players[pid], isHost = pid === R.host, m = R.settings.mode;
   return {
     code: R.code, host: R.host, hostOnline: online.has(R.host), me: pid, hand: R.hand, phase: R.phase, settings: R.settings,
@@ -304,7 +304,8 @@ function view(R, pid) {
     turn: betting(R) && R.toAct && R.settings.turnSec ? { left: R.paused ? (R.turnLeft || turnMs(R)) : Math.max(0, R.turnEnds - Date.now()), total: turnMs(R), paused: !!R.paused } : null,
     myCards: mine && mine.inHand ? R.holes[pid] || null : null,
     myRequest: R.requests[pid] ? { seat: R.requests[pid].seat } : null,
-    requests: isHost ? Object.entries(R.requests).map(([u, q]) => ({ u, name: q.name, seat: q.seat, back: R.ledger[u] ? R.ledger[u].out : null, online: online.has(u) })) : [],
+    myAv: R.av[pid] || null, fx: R.fx,
+    requests: isHost ? Object.entries(R.requests).map(([u, q]) => ({ u, name: q.name, seat: q.seat, back: R.ledger[u] ? R.ledger[u].out : null, online: online.has(u), av: R.av[u] || null })) : [],
   };
 }
 function broadcast(R) {
@@ -319,7 +320,7 @@ function newRoom(hostPid, s) {
     players: {}, requests: {}, ledger: {}, log: [], logN: 0, board: [], fullBoard: [], holes: {}, shown: {}, winners: [], dealerSeat: -1,
     curBet: 0, minRaise: s.bb, toAct: null, nextAt: 0, paused: false, timer: null, clients: new Set(),
     level: 0, levelLeft: 0, levelRef: 0, tourStarted: false, tourOver: false, champ: null,
-    actN: 0, turnT: null, turnEnds: 0, turnKey: '', turnLeft: 0 };
+    actN: 0, turnT: null, turnEnds: 0, turnKey: '', turnLeft: 0, av: {}, avImg: {}, fx: [], fxN: 0 };
   R.levelLeft = levelDur(R);
   rooms.set(code, R);
   return R;
@@ -427,6 +428,29 @@ function handle(R, u, b) {
       if (R.settings.auto && !betting(R) && R.phase !== 'waiting') scheduleNext(R); else if (!R.settings.auto) { clearTimeout(R.timer); R.nextAt = 0; }
       return null;
     case 'approvemode': if (!isHost) return NO; R.settings.approve = !!b.on; return null;
+    case 'avatar': {
+      if (!R.av[u] && Object.keys(R.av).length >= 60) return 'Demasiados avatares en esta mesa';
+      if (b.img) {
+        const m = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+\/=]+)$/.exec(String(b.img));
+        if (!m) return 'Imagen no válida';
+        const buf = Buffer.from(m[2], 'base64');
+        if (buf.length > 80000) return 'La imagen es demasiado grande';
+        R.avImg[u] = { buf, mime: 'image/' + m[1] };
+        R.av[u] = { img: ((R.av[u] && R.av[u].img) || 0) + 1 };
+        return null;
+      }
+      const idx = (v, n) => Number.isInteger(v) && v >= 0 && v < n ? v : -1;
+      const e = idx(b.e, 20), c = Math.max(0, idx(b.c, 8));
+      if (e < 0) return 'Avatar no válido';
+      R.av[u] = { e, c }; delete R.avImg[u]; return null;
+    }
+    case 'react': {
+      if (!p) return 'Siéntate para reaccionar';
+      const i = Number.isInteger(b.i) && b.i >= 0 && b.i < 10 ? b.i : -1; if (i < 0) return 'Reacción no válida';
+      const now = Date.now(); if (p.lastReact && now - p.lastReact < 1200) return null;
+      p.lastReact = now; R.fxN++; R.fx.push({ n: R.fxN, u, i }); if (R.fx.length > 8) R.fx = R.fx.slice(-8);
+      return null;
+    }
     case 'turnsec': {
       if (!isHost) return NO;
       const v = clean(b.sec, 0, 90, 30); if (!TURN_OPTS.includes(v)) return 'Tiempo no válido';
@@ -457,7 +481,7 @@ function handle(R, u, b) {
 function json(res, code, obj) { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); }
 function body(req) {
   return new Promise((ok, bad) => {
-    let s = ''; req.on('data', c => { s += c; if (s.length > 10000) { bad(new Error('too big')); req.destroy(); } });
+    let s = ''; req.on('data', c => { s += c; if (s.length > 150000) { bad(new Error('too big')); req.destroy(); } });
     req.on('end', () => { try { ok(JSON.parse(s || '{}')); } catch (e) { bad(e); } });
   });
 }
@@ -468,6 +492,12 @@ http.createServer(async (req, res) => {
   try {
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }); return res.end(HTML);
+    }
+    if (req.method === 'GET' && url.pathname === '/api/av') {
+      const R = rooms.get(String(url.searchParams.get('room'))), a = R && R.avImg[String(url.searchParams.get('u'))];
+      if (!a) { res.writeHead(404); return res.end(); }
+      res.writeHead(200, { 'Content-Type': a.mime, 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff' });
+      return res.end(a.buf);
     }
     if (req.method === 'GET' && url.pathname === '/api/exists') return json(res, 200, { exists: rooms.has(String(url.searchParams.get('room'))) });
     if (req.method === 'GET' && url.pathname === '/api/stream') {
