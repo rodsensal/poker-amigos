@@ -29,6 +29,33 @@ function blindsAt(R, lv) {
 const clockLeft = R => R.levelLeft - (R.levelRef ? Date.now() - R.levelRef : 0);
 function clockStop(R) { if (R.levelRef) { R.levelLeft = clockLeft(R); R.levelRef = 0; } }
 function clockStart(R) { if (!R.levelRef && isTour(R) && R.tourStarted && !R.paused && !R.tourOver) R.levelRef = Date.now(); }
+const TURN_OPTS = [0, 15, 20, 30, 45, 60, 90];
+const TURN_SCALE = Number(process.env.TURN_SCALE || 1); // solo para pruebas
+const turnMs = R => (R.settings.turnSec || 0) * 1000 * TURN_SCALE;
+
+// ---------- tiempo por turno ----------
+// Cada turno tiene su reloj; si se acaba, pasa (o se retira si debe igualar). Dos veces seguidas: queda ausente.
+function armTurn(R) {
+  const sec = R.settings.turnSec || 0;
+  if (!betting(R) || !R.toAct || !sec) { clearTimeout(R.turnT); R.turnEnds = 0; R.turnKey = ''; R.turnLeft = 0; return; }
+  const key = R.hand + ':' + R.actN + ':' + R.toAct;
+  if (R.paused) { if (R.turnEnds) { R.turnLeft = Math.max(0, R.turnEnds - Date.now()); clearTimeout(R.turnT); R.turnEnds = 0; } return; }
+  if (key === R.turnKey && R.turnEnds) return;
+  clearTimeout(R.turnT);
+  const ms = key === R.turnKey && R.turnLeft ? R.turnLeft : turnMs(R);
+  R.turnKey = key; R.turnLeft = 0; R.turnEnds = Date.now() + ms;
+  R.turnT = setTimeout(() => turnTimeout(R, key), ms);
+}
+function turnTimeout(R, key) {
+  if (R.turnKey !== key || R.paused || !betting(R) || !R.toAct) return;
+  const u = R.toAct, p = R.players[u]; if (!p) return;
+  R.turnKey = ''; R.turnEnds = 0;
+  L(R, u, 'se queda sin tiempo', 'timeout');
+  act(R, u, R.curBet - p.bet > 0 ? 'fold' : 'check');
+  p.timeouts = (p.timeouts || 0) + 1;
+  if (p.timeouts >= 2 && !p.sitout) { p.sitout = true; L(R, u, 'queda ausente por no jugar a tiempo', 'admin'); }
+  advance(R, u); applyPending(R); broadcast(R);
+}
 
 // ---------- evaluador de manos ----------
 function score5(cs) {
@@ -168,7 +195,7 @@ function startHand(R) {
     if (up) L(R, '', `Nivel ${R.level + 1}: ciegas ${fmt(R.sb)}/${fmt(R.bb)}`, 'level');
   } else { R.sb = R.settings.sb; R.bb = R.settings.bb; }
   S.forEach(u => R.players[u].inHand = true);
-  R.hand++; R.shown = {}; R.winners = []; R.board = [];
+  R.hand++; R.actN++; R.shown = {}; R.winners = []; R.board = [];
   const seats = S.map(u => R.players[u].seat);
   let d = seats.find(s => s > R.dealerSeat); if (d === undefined) d = seats[0]; R.dealerSeat = d;
   const di = seats.indexOf(d), n = S.length;
@@ -185,6 +212,7 @@ function startHand(R) {
   return null;
 }
 function act(R, u, a, amt) {
+  R.actN++;
   const p = R.players[u], toCall = R.curBet - p.bet;
   if (a === 'fold') { p.folded = true; L(R, u, 'se retira', 'fold'); return true; }
   if (a === 'check' || (a === 'call' && toCall <= 0)) { if (toCall > 0) return false; p.acted = true; L(R, u, 'pasa', 'check'); return true; }
@@ -209,6 +237,7 @@ function advance(R, u) {
   endStreet(R);
 }
 function endStreet(R) {
+  R.actN++;
   for (const u of inHand(R)) { R.players[u].bet = 0; R.players[u].acted = false; }
   R.curBet = 0; R.minRaise = R.bb;
   if (R.phase === 'river') return showdown(R);
@@ -271,13 +300,15 @@ function view(R, pid) {
     paused: R.paused, sb: R.sb, bb: R.bb, players, board: R.board, shown: R.shown, winners: R.winners, dealerSeat: R.dealerSeat,
     curBet: R.curBet, minRaise: R.minRaise, toAct: R.toAct, nextAt: R.nextAt, log: R.log, ledger: R.ledger,
     tour: isTour(R) ? { name: MODES[m], min: DUR[m], level: R.level + 1, cur: blindsAt(R, R.level), next: blindsAt(R, R.level + 1),
-      left: Math.max(0, clockLeft(R)), running: !!R.levelRef, started: !!R.tourStarted, over: !!R.tourOver, champ: R.champ || null } : null,
+      left: Math.max(0, clockLeft(R)), total: levelDur(R), running: !!R.levelRef, started: !!R.tourStarted, over: !!R.tourOver, champ: R.champ || null } : null,
+    turn: betting(R) && R.toAct && R.settings.turnSec ? { left: R.paused ? (R.turnLeft || turnMs(R)) : Math.max(0, R.turnEnds - Date.now()), total: turnMs(R), paused: !!R.paused } : null,
     myCards: mine && mine.inHand ? R.holes[pid] || null : null,
     myRequest: R.requests[pid] ? { seat: R.requests[pid].seat } : null,
     requests: isHost ? Object.entries(R.requests).map(([u, q]) => ({ u, name: q.name, seat: q.seat, back: R.ledger[u] ? R.ledger[u].out : null, online: online.has(u) })) : [],
   };
 }
 function broadcast(R) {
+  armTurn(R);
   R.active = Date.now();
   for (const c of R.clients) c.res.write(`data: ${JSON.stringify(view(R, c.pid))}\n\n`);
 }
@@ -287,7 +318,8 @@ function newRoom(hostPid, s) {
   const R = { code, host: hostPid, created: Date.now(), active: Date.now(), hand: 0, phase: 'waiting', settings: s, sb: s.sb, bb: s.bb,
     players: {}, requests: {}, ledger: {}, log: [], logN: 0, board: [], fullBoard: [], holes: {}, shown: {}, winners: [], dealerSeat: -1,
     curBet: 0, minRaise: s.bb, toAct: null, nextAt: 0, paused: false, timer: null, clients: new Set(),
-    level: 0, levelLeft: 0, levelRef: 0, tourStarted: false, tourOver: false, champ: null };
+    level: 0, levelLeft: 0, levelRef: 0, tourStarted: false, tourOver: false, champ: null,
+    actN: 0, turnT: null, turnEnds: 0, turnKey: '', turnLeft: 0 };
   R.levelLeft = levelDur(R);
   rooms.set(code, R);
   return R;
@@ -311,7 +343,7 @@ function handle(R, u, b) {
     }
     case 'cancelreq': delete R.requests[u]; return null;
     case 'leave': delete R.requests[u]; removePlayer(R, u); return null;
-    case 'sitout': if (!p) return 'No estás sentado'; p.sitout = !p.sitout; L(R, u, p.sitout ? 'se ausenta' : 'vuelve al juego', 'admin'); return null;
+    case 'sitout': if (!p) return 'No estás sentado'; p.sitout = !p.sitout; if (!p.sitout) p.timeouts = 0; L(R, u, p.sitout ? 'se ausenta' : 'vuelve al juego', 'admin'); return null;
     case 'show':
       if (R.holes[u] && !betting(R) && R.phase !== 'waiting' && !R.shown[u]) { R.shown[u] = R.holes[u]; L(R, u, `enseña ${R.holes[u].map(cardTxt).join(' ')}`, 'show'); }
       return null;
@@ -319,7 +351,7 @@ function handle(R, u, b) {
       if (R.paused) return 'La partida está en pausa';
       if (R.toAct !== u || !betting(R) || b.hand !== R.hand) return 'No es tu turno';
       if (!act(R, u, b.a, clean(b.amt, 0, 1e12, 0))) return 'Jugada no válida';
-      advance(R, u); return null;
+      p.timeouts = 0; advance(R, u); return null;
     // ----- solo el anfitrión -----
     case 'approve': {
       if (!isHost) return NO;
@@ -395,6 +427,12 @@ function handle(R, u, b) {
       if (R.settings.auto && !betting(R) && R.phase !== 'waiting') scheduleNext(R); else if (!R.settings.auto) { clearTimeout(R.timer); R.nextAt = 0; }
       return null;
     case 'approvemode': if (!isHost) return NO; R.settings.approve = !!b.on; return null;
+    case 'turnsec': {
+      if (!isHost) return NO;
+      const v = clean(b.sec, 0, 90, 30); if (!TURN_OPTS.includes(v)) return 'Tiempo no válido';
+      R.settings = { ...R.settings, turnSec: v };
+      L(R, '', v ? `Tiempo por turno: ${v} s (desde el próximo turno)` : 'Sin límite de tiempo por turno', 'admin'); return null;
+    }
     case 'chips': {
       if (!isHost) return NO;
       const amount = clean(b.amount, 0, 1e10, -1);
@@ -447,7 +485,8 @@ http.createServer(async (req, res) => {
       if (rooms.size > 1000) return json(res, 503, { error: 'Demasiadas mesas abiertas' });
       const sb = clean(b.sb, 1, 1e9, 10), bb = clean(b.bb, sb, 1e9, Math.max(sb, 20)), st = clean(b.stack, 10, 1e10, 2000);
       const mode = MODES[b.mode] ? b.mode : 'fixed';
-      const R = newRoom(pidOf(b.id), { sb, bb, stack: st, auto: true, approve: b.approve !== false, mode });
+      const ts = clean(b.turn, 0, 90, 30), turnSec = TURN_OPTS.includes(ts) ? ts : 30;
+      const R = newRoom(pidOf(b.id), { sb, bb, stack: st, auto: true, approve: b.approve !== false, mode, turnSec });
       return json(res, 200, { code: R.code });
     }
     if (req.method === 'POST' && url.pathname === '/api/act') {
@@ -466,5 +505,5 @@ http.createServer(async (req, res) => {
 // mantener vivas las conexiones y limpiar mesas abandonadas
 setInterval(() => { for (const R of rooms.values()) for (const c of R.clients) c.res.write(': ping\n\n'); }, 20000);
 setInterval(() => {
-  for (const [k, R] of rooms) if (!R.clients.size && Date.now() - R.active > 12 * 3600e3) { clearTimeout(R.timer); rooms.delete(k); }
+  for (const [k, R] of rooms) if (!R.clients.size && Date.now() - R.active > 12 * 3600e3) { clearTimeout(R.timer); clearTimeout(R.turnT); rooms.delete(k); }
 }, 30 * 60e3);
