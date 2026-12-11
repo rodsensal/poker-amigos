@@ -5,9 +5,30 @@ const PORT = process.env.PORT || 3000;
 const HTML = fs.readFileSync([path.join(__dirname, 'public', 'index.html'), path.join(__dirname, 'index.html')].find(f => fs.existsSync(f)));
 const rooms = new Map();
 const RK = '23456789TJQKA';
+const SU = { s: '♠', h: '♥', d: '♦', c: '♣' };
 const HN = ['Carta alta', 'Pareja', 'Doble pareja', 'Trío', 'Escalera', 'Color', 'Full', 'Póker', 'Escalera de color'];
 const fmt = x => Number(x || 0).toLocaleString('es-ES');
 const pidOf = id => crypto.createHash('sha256').update(String(id)).digest('hex').slice(0, 12);
+const cardTxt = c => (c[0] === 'T' ? '10' : c[0]) + SU[c[1]];
+
+// ---------- tipos de partida y niveles de ciegas ----------
+const MODES = { fixed: 'Ciegas fijas', hyper: 'Torneo híper-turbo', turbo: 'Torneo turbo', regular: 'Torneo regular', slow: 'Torneo lento' };
+const DUR = { hyper: 3, turbo: 5, regular: 10, slow: 20 }; // minutos por nivel
+const DUR_SCALE = Number(process.env.DUR_SCALE || 1); // solo para pruebas
+const MULT = [1, 1.5, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60, 80, 100, 120, 150, 200, 250, 300, 400, 500, 600, 800, 1000];
+const nice = x => { if (x < 20) return Math.max(1, Math.round(x)); const d = 10 ** (Math.floor(Math.log10(x)) - 1); return Math.round(x / d) * d; };
+const isTour = R => R.settings.mode !== 'fixed';
+const levelDur = R => (DUR[R.settings.mode] || 10) * 60000 * DUR_SCALE;
+function blindsAt(R, lv) {
+  const s = R.settings;
+  if (lv <= 0) return { sb: s.sb, bb: s.bb };
+  const m = lv < MULT.length ? MULT[lv] : MULT[MULT.length - 1] * 2 ** (lv - MULT.length + 1);
+  const bb = nice(s.bb * m);
+  return { sb: nice(bb / 2), bb };
+}
+const clockLeft = R => R.levelLeft - (R.levelRef ? Date.now() - R.levelRef : 0);
+function clockStop(R) { if (R.levelRef) { R.levelLeft = clockLeft(R); R.levelRef = 0; } }
+function clockStart(R) { if (!R.levelRef && isTour(R) && R.tourStarted && !R.paused && !R.tourOver) R.levelRef = Date.now(); }
 
 // ---------- evaluador de manos ----------
 function score5(cs) {
@@ -42,11 +63,19 @@ function best(cs) {
 }
 
 // ---------- motor de la mesa ----------
-const L = (R, u, m) => { R.log.push({ u: u || '', m }); if (R.log.length > 40) R.log = R.log.slice(-40); };
+// Cada línea del registro lleva un número (n) y un tipo (k) que el cliente usa para los sonidos.
+const L = (R, u, m, k) => { R.logN++; R.log.push({ n: R.logN, u: u || '', m, k: k || '' }); if (R.log.length > 50) R.log = R.log.slice(-50); };
 const betting = R => ['preflop', 'flop', 'turn', 'river'].includes(R.phase);
 const inHand = R => Object.keys(R.players).filter(u => R.players[u].inHand).sort((a, b) => R.players[a].seat - R.players[b].seat);
 const live = R => inHand(R).filter(u => !R.players[u].folded);
+const active = (R, p) => betting(R) && p.inHand && !p.folded;
 const seatTaken = (R, i) => Object.values(R.players).some(p => p.seat === i);
+const freeSeat = R => { for (let i = 0; i < 9; i++) if (!seatTaken(R, i)) return i; return -1; };
+const nameTaken = (R, name, except) => {
+  const n = name.toLowerCase();
+  return Object.entries(R.players).some(([k, p]) => k !== except && p.name.toLowerCase() === n) ||
+    Object.entries(R.requests).some(([k, q]) => k !== except && q.name.toLowerCase() === n);
+};
 function nextActor(R, seat) {
   const Lh = inHand(R), can = Lh.filter(u => !R.players[u].folded && !R.players[u].allin);
   if (!can.length) return null;
@@ -59,41 +88,85 @@ function nextActor(R, seat) {
   return null;
 }
 function put(p, x) { x = Math.min(x, p.stack); p.stack -= x; p.bet += x; p.total += x; if (p.stack === 0) p.allin = true; return x; }
-function addPlayer(R, u, name, seat) {
-  const st = R.settings.stack;
+
+// Sentarse: quien ya jugó vuelve con las fichas que tenía al irse; nadie recibe fichas nuevas por su cuenta.
+function seatPlayer(R, u, name, seat) {
+  const l = R.ledger[u];
+  let st;
+  if (l) { st = l.out; l.out = 0; l.name = name; L(R, u, `vuelve a la mesa con ${fmt(st)}`, 'sit'); }
+  else { st = R.settings.stack; R.ledger[u] = { name, in: st, out: 0 }; L(R, u, `se sienta con ${fmt(st)}`, 'sit'); }
   R.players[u] = { name, seat, stack: st, bet: 0, total: 0, inHand: false, folded: false, allin: false, acted: false, sitout: false };
-  const l = R.ledger[u] || (R.ledger[u] = { name, in: 0, out: 0 });
-  l.name = name; l.in += st;
-  L(R, u, `se sienta con ${fmt(st)}`);
+  delete R.requests[u];
 }
-function addChips(R, u) { const p = R.players[u], st = R.settings.stack; p.stack += st; R.ledger[u].in += st; L(R, u, `recompra ${fmt(st)}`); }
-function finalizeLeave(R, u) { const p = R.players[u]; if (!p) return; R.ledger[u].out += p.stack; delete R.players[u]; L(R, u, 'se levanta de la mesa'); }
+function finalizeLeave(R, u) {
+  const p = R.players[u]; if (!p) return;
+  R.ledger[u].out += p.stack; delete R.players[u]; L(R, u, 'se levanta de la mesa', 'leave');
+}
 function removePlayer(R, u) {
   const p = R.players[u]; if (!p) return;
-  if (betting(R) && p.inHand && !p.folded) {
-    p.folded = true; p.leaving = true; L(R, u, 'se retira');
-    if (R.toAct === u) advance(R, u); else if (live(R).length === 1) winAlone(R, live(R)[0]);
-  } else if (p.inHand && !betting(R) && R.phase !== 'waiting') p.leaving = true;
-  else finalizeLeave(R, u);
+  if (betting(R) && p.inHand) {
+    // La mano sigue: lo que apostó se queda en el bote y se va al acabar la mano.
+    p.leaving = true;
+    if (!p.folded) {
+      p.folded = true; L(R, u, 'se retira', 'fold');
+      if (R.toAct === u) advance(R, u); else if (live(R).length === 1) winAlone(R, live(R)[0]);
+    }
+  } else finalizeLeave(R, u);
+}
+// Ajuste de fichas del anfitrión: inmediato si el jugador no está jugando la mano; si no, al acabarla.
+function applyChips(R, u, amount) {
+  const p = R.players[u]; if (!p) return;
+  R.ledger[u].in += amount - p.stack; p.stack = amount; delete p.pend;
+  if (amount > 0) delete p.elim;
+  L(R, u, `tiene ahora ${fmt(amount)} fichas (ajuste del anfitrión)`, 'admin');
+}
+function setChips(R, u, amount) {
+  const p = R.players[u]; if (!p) return;
+  if (active(R, p)) { p.pend = amount; L(R, u, `tendrá ${fmt(amount)} fichas al acabar la mano (ajuste del anfitrión)`, 'admin'); }
+  else applyChips(R, u, amount);
+}
+function applyPending(R) { for (const [u, p] of Object.entries(R.players)) if (p.pend != null && !active(R, p)) applyChips(R, u, p.pend); }
+// Torneo: quien se queda sin fichas queda eliminado; el último con fichas gana.
+function eliminate(R) {
+  if (!isTour(R) || !R.tourStarted || R.tourOver) return;
+  const busted = inHand(R).filter(u => { const p = R.players[u]; return p.stack === 0 && !p.elim && !p.leaving; })
+    .sort((a, b) => R.players[b].total - R.players[a].total);
+  const alive = Object.keys(R.players).filter(u => R.players[u].stack > 0 && !R.players[u].leaving);
+  busted.forEach((u, i) => { const place = alive.length + 1 + i; R.players[u].elim = place; L(R, u, `queda eliminado (${place}º)`, 'out'); });
+  if (alive.length === 1 && Object.values(R.players).some(p => p.elim)) {
+    R.tourOver = true; R.champ = alive[0]; clockStop(R); clearTimeout(R.timer); R.nextAt = 0;
+    L(R, alive[0], '¡gana el torneo!', 'champ');
+  }
+}
+function settle(R) {
+  applyPending(R); eliminate(R);
+  for (const u of Object.keys(R.players)) if (R.players[u].leaving) finalizeLeave(R, u);
 }
 function scheduleNext(R) {
   clearTimeout(R.timer); R.nextAt = 0;
-  if (!R.settings.auto) return;
+  if (!R.settings.auto || R.paused || R.tourOver) return;
   const h = R.hand; R.nextAt = Date.now() + 7000;
-  R.timer = setTimeout(() => { if (R.hand === h && !betting(R)) { startHand(R); broadcast(R); } }, 7000);
+  R.timer = setTimeout(() => { if (R.hand === h && !betting(R) && !R.paused) { startHand(R); broadcast(R); } }, 7000);
 }
 function startHand(R) {
+  if (R.paused) return 'La partida está en pausa';
+  if (isTour(R) && R.tourOver) return 'El torneo ha terminado: pulsa «Nuevo torneo» para empezar otro';
   clearTimeout(R.timer);
   for (const u of Object.keys(R.players)) if (R.players[u].leaving) finalizeLeave(R, u);
-  for (const u of Object.keys(R.players)) {
-    const p = R.players[u];
-    if (p.rebuy) { addChips(R, u); p.rebuy = false; }
-    Object.assign(p, { inHand: false, bet: 0, total: 0, folded: false, allin: false, acted: false });
-  }
-  R.sb = R.settings.sb; R.bb = R.settings.bb; R.nextAt = 0;
+  for (const p of Object.values(R.players)) Object.assign(p, { inHand: false, bet: 0, total: 0, folded: false, allin: false, acted: false });
+  applyPending(R);
+  R.nextAt = 0;
   const S = Object.keys(R.players).filter(u => !R.players[u].sitout && R.players[u].stack > 0)
     .sort((a, b) => R.players[a].seat - R.players[b].seat);
   if (S.length < 2) { R.phase = 'waiting'; R.toAct = null; return 'Hacen falta al menos 2 jugadores sentados con fichas'; }
+  if (isTour(R)) {
+    if (!R.tourStarted) { R.tourStarted = true; R.level = 0; R.levelLeft = levelDur(R); L(R, '', `Empieza el ${MODES[R.settings.mode].toLowerCase()}: niveles de ${DUR[R.settings.mode]} min`, 'level'); }
+    clockStart(R);
+    let up = false;
+    while (clockLeft(R) <= 0) { R.level++; R.levelLeft += levelDur(R); up = true; }
+    const b = blindsAt(R, R.level); R.sb = b.sb; R.bb = b.bb;
+    if (up) L(R, '', `Nivel ${R.level + 1}: ciegas ${fmt(R.sb)}/${fmt(R.bb)}`, 'level');
+  } else { R.sb = R.settings.sb; R.bb = R.settings.bb; }
   S.forEach(u => R.players[u].inHand = true);
   R.hand++; R.shown = {}; R.winners = []; R.board = [];
   const seats = S.map(u => R.players[u].seat);
@@ -104,18 +177,18 @@ function startHand(R) {
   for (let i = deck.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [deck[i], deck[j]] = [deck[j], deck[i]]; }
   R.holes = {}; S.forEach((u, i) => R.holes[u] = [deck[i], deck[i + n]]);
   R.fullBoard = deck.slice(2 * n + 1, 2 * n + 6);
-  L(R, '', `— Mano #${R.hand} —`);
+  L(R, '', `— Mano #${R.hand} —`, 'deal');
   put(R.players[sbU], R.sb); put(R.players[bbU], R.bb);
-  L(R, sbU, `pone ciega pequeña ${fmt(R.players[sbU].bet)}`); L(R, bbU, `pone ciega grande ${fmt(R.players[bbU].bet)}`);
+  L(R, sbU, `pone ciega pequeña ${fmt(R.players[sbU].bet)}`, 'blind'); L(R, bbU, `pone ciega grande ${fmt(R.players[bbU].bet)}`, 'blind');
   R.curBet = Math.max(R.players[sbU].bet, R.players[bbU].bet, R.bb); R.minRaise = R.bb; R.phase = 'preflop';
   R.toAct = nextActor(R, R.players[bbU].seat); if (!R.toAct) endStreet(R);
   return null;
 }
 function act(R, u, a, amt) {
   const p = R.players[u], toCall = R.curBet - p.bet;
-  if (a === 'fold') { p.folded = true; L(R, u, 'se retira'); return true; }
-  if (a === 'check' || (a === 'call' && toCall <= 0)) { if (toCall > 0) return false; p.acted = true; L(R, u, 'pasa'); return true; }
-  if (a === 'call') { const x = put(p, toCall); p.acted = true; L(R, u, `iguala ${fmt(x)}${p.allin ? ' (all-in)' : ''}`); return true; }
+  if (a === 'fold') { p.folded = true; L(R, u, 'se retira', 'fold'); return true; }
+  if (a === 'check' || (a === 'call' && toCall <= 0)) { if (toCall > 0) return false; p.acted = true; L(R, u, 'pasa', 'check'); return true; }
+  if (a === 'call') { const x = put(p, toCall); p.acted = true; L(R, u, `iguala ${fmt(x)}${p.allin ? ' (all-in)' : ''}`, p.allin ? 'allin' : 'call'); return true; }
   if (a === 'raise') {
     const max = p.bet + p.stack; let to = Math.floor(amt) || 0;
     if (to >= max) to = max;
@@ -125,7 +198,7 @@ function act(R, u, a, amt) {
     const was = R.curBet; put(p, to - p.bet);
     if (to - R.curBet >= R.minRaise) { R.minRaise = to - R.curBet; for (const o of inHand(R)) if (o !== u) R.players[o].acted = false; }
     R.curBet = to; p.acted = true;
-    L(R, u, `${was === 0 ? 'apuesta' : 'sube a'} ${fmt(to)}${p.allin ? ' (all-in)' : ''}`);
+    L(R, u, `${was === 0 ? 'apuesta' : 'sube a'} ${fmt(to)}${p.allin ? ' (all-in)' : ''}`, p.allin ? 'allin' : (was === 0 ? 'bet' : 'raise'));
     return true;
   }
   return false;
@@ -139,21 +212,30 @@ function endStreet(R) {
   for (const u of inHand(R)) { R.players[u].bet = 0; R.players[u].acted = false; }
   R.curBet = 0; R.minRaise = R.bb;
   if (R.phase === 'river') return showdown(R);
-  if (live(R).filter(u => !R.players[u].allin).length <= 1) { R.board = R.fullBoard.slice(); return showdown(R); }
+  if (live(R).filter(u => !R.players[u].allin).length <= 1) {
+    const rest = R.fullBoard.slice(R.board.length);
+    if (rest.length) L(R, '', `Se reparte el resto: ${rest.map(cardTxt).join(' ')}`, 'board');
+    R.board = R.fullBoard.slice(); return showdown(R);
+  }
   const n = { preflop: 3, flop: 4, turn: 5 }[R.phase];
   R.phase = { preflop: 'flop', flop: 'turn', turn: 'river' }[R.phase];
+  const prev = R.board.length;
   R.board = R.fullBoard.slice(0, n);
+  L(R, '', `${{ flop: 'Flop', turn: 'Turn', river: 'River' }[R.phase]}: ${R.board.slice(prev).map(cardTxt).join(' ')}`, 'board');
   R.toAct = nextActor(R, R.dealerSeat); if (!R.toAct) endStreet(R);
 }
 function winAlone(R, u) {
   let t = 0; for (const x of inHand(R)) { t += R.players[x].total; R.players[x].bet = 0; }
   R.players[u].stack += t; R.phase = 'ended'; R.toAct = null; R.winners = [{ u, a: t, h: '' }];
-  L(R, u, `gana ${fmt(t)} sin mostrar`); scheduleNext(R);
+  L(R, u, `gana ${fmt(t)} sin mostrar`, 'win'); settle(R); scheduleNext(R);
 }
 function showdown(R) {
   R.phase = 'showdown'; R.toAct = null; R.board = R.fullBoard.slice();
   const all = inHand(R), lv = live(R), sc = {};
-  for (const u of lv) { R.shown[u] = R.holes[u]; sc[u] = best([...R.holes[u], ...R.fullBoard]); }
+  for (const u of lv) {
+    R.shown[u] = R.holes[u]; sc[u] = best([...R.holes[u], ...R.fullBoard]);
+    L(R, u, `enseña ${R.holes[u].map(cardTxt).join(' ')} (${HN[sc[u].cat]})`, 'show');
+  }
   const levels = [...new Set(all.map(u => R.players[u].total).filter(x => x > 0))].sort((a, b) => a - b);
   const won = {}, order = u => (R.players[u].seat - R.dealerSeat + 9) % 9 || 9;
   let prev = 0, carry = 0, lastW = [];
@@ -171,9 +253,9 @@ function showdown(R) {
     lastW = W;
   }
   if (carry && lastW.length) won[lastW[0]] += carry;
-  R.winners = Object.entries(won).map(([u, a]) => { R.players[u].stack += a; L(R, u, `gana ${fmt(a)} con ${HN[sc[u].cat]}`); return { u, a, h: HN[sc[u].cat] }; });
+  R.winners = Object.entries(won).map(([u, a]) => { R.players[u].stack += a; L(R, u, `gana ${fmt(a)} con ${HN[sc[u].cat]}`, 'win'); return { u, a, h: HN[sc[u].cat] }; });
   for (const u of all) R.players[u].bet = 0;
-  scheduleNext(R);
+  settle(R); scheduleNext(R);
 }
 
 // ---------- vistas y conexiones ----------
@@ -182,13 +264,17 @@ function view(R, pid) {
   const players = {};
   for (const [u, p] of Object.entries(R.players))
     players[u] = { name: p.name, seat: p.seat, stack: p.stack, bet: p.bet, total: p.total, inHand: p.inHand, folded: p.folded,
-      allin: p.allin, sitout: p.sitout, leaving: !!p.leaving, rebuy: !!p.rebuy, online: online.has(u) };
-  const mine = R.players[pid];
+      allin: p.allin, sitout: p.sitout, leaving: !!p.leaving, pend: p.pend == null ? null : p.pend, elim: p.elim || null, online: online.has(u) };
+  const mine = R.players[pid], isHost = pid === R.host, m = R.settings.mode;
   return {
     code: R.code, host: R.host, hostOnline: online.has(R.host), me: pid, hand: R.hand, phase: R.phase, settings: R.settings,
-    sb: R.sb, bb: R.bb, players, board: R.board, shown: R.shown, winners: R.winners, dealerSeat: R.dealerSeat,
+    paused: R.paused, sb: R.sb, bb: R.bb, players, board: R.board, shown: R.shown, winners: R.winners, dealerSeat: R.dealerSeat,
     curBet: R.curBet, minRaise: R.minRaise, toAct: R.toAct, nextAt: R.nextAt, log: R.log, ledger: R.ledger,
-    myCards: mine && mine.inHand ? R.holes[pid] || null : null, watchers: online.size,
+    tour: isTour(R) ? { name: MODES[m], min: DUR[m], level: R.level + 1, cur: blindsAt(R, R.level), next: blindsAt(R, R.level + 1),
+      left: Math.max(0, clockLeft(R)), running: !!R.levelRef, started: !!R.tourStarted, over: !!R.tourOver, champ: R.champ || null } : null,
+    myCards: mine && mine.inHand ? R.holes[pid] || null : null,
+    myRequest: R.requests[pid] ? { seat: R.requests[pid].seat } : null,
+    requests: isHost ? Object.entries(R.requests).map(([u, q]) => ({ u, name: q.name, seat: q.seat, back: R.ledger[u] ? R.ledger[u].out : null, online: online.has(u) })) : [],
   };
 }
 function broadcast(R) {
@@ -199,8 +285,10 @@ function newRoom(hostPid, s) {
   const ch = 'abcdefghjkmnpqrstuvwxyz23456789';
   let code; do { code = ''; for (let i = 0; i < 5; i++) code += ch[crypto.randomInt(ch.length)]; } while (rooms.has(code));
   const R = { code, host: hostPid, created: Date.now(), active: Date.now(), hand: 0, phase: 'waiting', settings: s, sb: s.sb, bb: s.bb,
-    players: {}, ledger: {}, log: [], board: [], fullBoard: [], holes: {}, shown: {}, winners: [], dealerSeat: -1,
-    curBet: 0, minRaise: s.bb, toAct: null, nextAt: 0, timer: null, clients: new Set() };
+    players: {}, requests: {}, ledger: {}, log: [], logN: 0, board: [], fullBoard: [], holes: {}, shown: {}, winners: [], dealerSeat: -1,
+    curBet: 0, minRaise: s.bb, toAct: null, nextAt: 0, paused: false, timer: null, clients: new Set(),
+    level: 0, levelLeft: 0, levelRef: 0, tourStarted: false, tourOver: false, champ: null };
+  R.levelLeft = levelDur(R);
   rooms.set(code, R);
   return R;
 }
@@ -208,51 +296,120 @@ const clean = (v, lo, hi, d) => { v = Math.floor(Number(v)); return Number.isFin
 const cleanName = n => String(n || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 18);
 
 function handle(R, u, b) {
-  const p = R.players[u], isHost = u === R.host;
-  const hostOk = isHost || (!view(R, u).hostOnline && !!p);
+  const p = R.players[u], isHost = u === R.host, NO = 'Solo el anfitrión puede hacer eso';
+  const t = String(b.target || '');
   switch (b.a) {
     case 'sit': {
       const name = cleanName(b.name), seat = clean(b.seat, -1, 8, -1);
       if (!name) return 'Escribe un apodo';
       if (p) return 'Ya estás sentado';
       if (seat < 0 || seatTaken(R, seat)) return 'Ese asiento está ocupado';
-      if (Object.values(R.players).some(x => x.name.toLowerCase() === name.toLowerCase())) return 'Ese apodo ya está en la mesa';
-      addPlayer(R, u, name, seat); return null;
-    }
-    case 'leave': removePlayer(R, u); return null;
-    case 'sitout': if (!p) return 'No estás sentado'; p.sitout = !p.sitout; L(R, u, p.sitout ? 'se ausenta' : 'vuelve a la mesa'); return null;
-    case 'rebuy':
-      if (!p) return 'No estás sentado';
-      if (betting(R) && p.inHand && !p.folded) { p.rebuy = true; L(R, u, 'recomprará al acabar la mano'); } else addChips(R, u);
+      if (nameTaken(R, name, u)) return 'Ese apodo ya está en la mesa';
+      if (isHost || !R.settings.approve) { seatPlayer(R, u, name, seat); return null; }
+      R.requests[u] = { name, seat, t: Date.now() };
       return null;
+    }
+    case 'cancelreq': delete R.requests[u]; return null;
+    case 'leave': delete R.requests[u]; removePlayer(R, u); return null;
+    case 'sitout': if (!p) return 'No estás sentado'; p.sitout = !p.sitout; L(R, u, p.sitout ? 'se ausenta' : 'vuelve al juego', 'admin'); return null;
     case 'show':
-      if (R.holes[u] && !betting(R) && R.phase !== 'waiting') { R.shown[u] = R.holes[u]; L(R, u, 'enseña sus cartas'); }
+      if (R.holes[u] && !betting(R) && R.phase !== 'waiting' && !R.shown[u]) { R.shown[u] = R.holes[u]; L(R, u, `enseña ${R.holes[u].map(cardTxt).join(' ')}`, 'show'); }
       return null;
     case 'fold': case 'check': case 'call': case 'raise':
+      if (R.paused) return 'La partida está en pausa';
       if (R.toAct !== u || !betting(R) || b.hand !== R.hand) return 'No es tu turno';
       if (!act(R, u, b.a, clean(b.amt, 0, 1e12, 0))) return 'Jugada no válida';
       advance(R, u); return null;
+    // ----- solo el anfitrión -----
+    case 'approve': {
+      if (!isHost) return NO;
+      const q = R.requests[t]; if (!q) return 'Esa solicitud ya no existe';
+      if (R.players[t]) { delete R.requests[t]; return null; }
+      const seat = seatTaken(R, q.seat) ? freeSeat(R) : q.seat;
+      if (seat < 0) return 'La mesa está llena';
+      if (nameTaken(R, q.name, t)) { delete R.requests[t]; return 'Ya hay alguien con ese apodo en la mesa'; }
+      seatPlayer(R, t, q.name, seat); return null;
+    }
+    case 'reject': if (!isHost) return NO; delete R.requests[t]; return null;
     case 'deal':
-      if (!hostOk) return 'Solo el anfitrión reparte';
+      if (!isHost) return NO;
+      if (R.paused) return 'Reanuda la partida primero';
       if (betting(R)) return 'Hay una mano en juego';
       return startHand(R);
+    case 'pause':
+      if (!isHost) return NO;
+      R.paused = !!b.on;
+      if (R.paused) { clearTimeout(R.timer); R.nextAt = 0; clockStop(R); L(R, '', 'Partida en pausa', 'admin'); }
+      else { clockStart(R); L(R, '', 'Partida reanudada', 'admin'); if (!betting(R) && R.phase !== 'waiting') scheduleNext(R); }
+      return null;
     case 'cfg': {
-      if (!isHost) return 'Solo el anfitrión';
+      if (!isHost) return NO;
       const sb = clean(b.sb, 1, 1e9, R.settings.sb), bb = clean(b.bb, sb, 1e9, Math.max(sb, R.settings.bb)), st = clean(b.stack, 10, 1e10, R.settings.stack);
-      R.settings = { ...R.settings, sb, bb, stack: st }; L(R, '', `Nuevas ciegas ${fmt(sb)}/${fmt(bb)}, compra ${fmt(st)}`); return null;
+      R.settings = { ...R.settings, sb, bb, stack: st };
+      if (isTour(R)) { const x = blindsAt(R, R.level); L(R, '', `Ciegas del nivel 1: ${fmt(sb)}/${fmt(bb)} (nivel actual: ${fmt(x.sb)}/${fmt(x.bb)} desde la próxima mano); los nuevos empiezan con ${fmt(st)}`, 'admin'); }
+      else L(R, '', `Ciegas ${fmt(sb)}/${fmt(bb)} desde la próxima mano; los nuevos empiezan con ${fmt(st)}`, 'admin');
+      return null;
+    }
+    case 'mode': {
+      if (!isHost) return NO;
+      const m = String(b.mode || '');
+      if (!MODES[m]) return 'Tipo de partida no válido';
+      if (m === R.settings.mode) return null;
+      const wasTour = isTour(R), running = !!R.levelRef;
+      clockStop(R);
+      R.settings = { ...R.settings, mode: m };
+      if (m === 'fixed') L(R, '', `Tipo de partida: ${MODES[m]} (${fmt(R.settings.sb)}/${fmt(R.settings.bb)} desde la próxima mano)`, 'admin');
+      else {
+        if (!wasTour) { R.level = 0; R.tourStarted = false; R.tourOver = false; R.champ = null; }
+        R.levelLeft = levelDur(R);
+        if (running) clockStart(R);
+        L(R, '', `Tipo de partida: ${MODES[m]} · niveles de ${DUR[m]} min`, 'admin');
+      }
+      return null;
+    }
+    case 'level': {
+      if (!isHost) return NO;
+      if (!isTour(R)) return 'Solo se puede en torneo';
+      const nl = Math.max(0, R.level + (Number(b.dir) < 0 ? -1 : 1));
+      const running = !!R.levelRef; clockStop(R);
+      R.level = nl; R.levelLeft = levelDur(R); if (running) clockStart(R);
+      const x = blindsAt(R, nl);
+      L(R, '', `El anfitrión pone el nivel ${nl + 1}: ciegas ${fmt(x.sb)}/${fmt(x.bb)} desde la próxima mano`, 'level');
+      return null;
+    }
+    case 'newtour': {
+      if (!isHost) return NO;
+      if (!isTour(R)) return 'Solo se puede en torneo';
+      if (betting(R)) return 'Espera a que acabe la mano';
+      const st = R.settings.stack;
+      for (const [k, x] of Object.entries(R.players)) { R.ledger[k].in += st - x.stack; x.stack = st; delete x.pend; delete x.elim; }
+      clearTimeout(R.timer); R.nextAt = 0;
+      R.level = 0; R.levelLeft = levelDur(R); R.levelRef = 0; R.tourStarted = false; R.tourOver = false; R.champ = null;
+      R.phase = 'waiting'; R.winners = []; R.shown = {}; R.board = [];
+      L(R, '', `Nuevo torneo: todos empiezan con ${fmt(st)} fichas`, 'level');
+      return null;
     }
     case 'auto':
-      if (!isHost) return 'Solo el anfitrión';
-      R.settings.auto = !!b.on; if (R.settings.auto && !betting(R) && R.phase !== 'waiting') scheduleNext(R); else if (!R.settings.auto) { clearTimeout(R.timer); R.nextAt = 0; }
+      if (!isHost) return NO;
+      R.settings.auto = !!b.on;
+      if (R.settings.auto && !betting(R) && R.phase !== 'waiting') scheduleNext(R); else if (!R.settings.auto) { clearTimeout(R.timer); R.nextAt = 0; }
       return null;
-    case 'kick': {
-      if (!isHost) return 'Solo el anfitrión';
-      const t = String(b.target || ''); if (!R.players[t]) return 'Ese jugador ya no está';
-      removePlayer(R, t); if (R.players[t] && !R.players[t].leaving) finalizeLeave(R, t); return null;
+    case 'approvemode': if (!isHost) return NO; R.settings.approve = !!b.on; return null;
+    case 'chips': {
+      if (!isHost) return NO;
+      const amount = clean(b.amount, 0, 1e10, -1);
+      if (amount < 0) return 'Cantidad no válida';
+      if (!R.players[t]) return 'Ese jugador ya no está';
+      setChips(R, t, amount); return null;
     }
+    case 'kick':
+      if (!isHost) return NO;
+      delete R.requests[t];
+      if (!R.players[t]) return null;
+      removePlayer(R, t); if (R.players[t] && !R.players[t].leaving) finalizeLeave(R, t); return null;
     case 'force':
-      if (!hostOk) return 'Solo el anfitrión';
-      if (R.toAct && betting(R)) { const t = R.toAct; act(R, t, 'fold'); advance(R, t); }
+      if (!isHost) return NO;
+      if (R.toAct && betting(R)) { const x = R.toAct; act(R, x, 'fold'); advance(R, x); }
       return null;
   }
   return 'Acción desconocida';
@@ -289,7 +446,8 @@ http.createServer(async (req, res) => {
       if (!validId(b.id)) return json(res, 400, { error: 'Identificador no válido' });
       if (rooms.size > 1000) return json(res, 503, { error: 'Demasiadas mesas abiertas' });
       const sb = clean(b.sb, 1, 1e9, 10), bb = clean(b.bb, sb, 1e9, Math.max(sb, 20)), st = clean(b.stack, 10, 1e10, 2000);
-      const R = newRoom(pidOf(b.id), { sb, bb, stack: st, auto: true });
+      const mode = MODES[b.mode] ? b.mode : 'fixed';
+      const R = newRoom(pidOf(b.id), { sb, bb, stack: st, auto: true, approve: b.approve !== false, mode });
       return json(res, 200, { code: R.code });
     }
     if (req.method === 'POST' && url.pathname === '/api/act') {
@@ -297,6 +455,7 @@ http.createServer(async (req, res) => {
       if (!R) return json(res, 404, { error: 'Mesa no encontrada' });
       if (!validId(b.id)) return json(res, 400, { error: 'Identificador no válido' });
       const err = handle(R, pidOf(b.id), b);
+      applyPending(R);
       broadcast(R);
       return json(res, err ? 400 : 200, err ? { error: err } : { ok: true });
     }
